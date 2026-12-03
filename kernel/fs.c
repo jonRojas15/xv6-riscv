@@ -434,26 +434,44 @@ bmap(struct inode *ip, uint bn)
   }
   bn -= NDIRECT;
 
+
   if (bn < NINDIRECT) {
-    // Load indirect block, allocating if necessary.
+    int new_indirect = 0;
+
+    // Allocate the indirect block if necessary.
     if ((addr = ip->addrs[NDIRECT]) == 0) {
       addr = balloc(ip->dev);
+
       if (addr == 0)
         return 0;
+
       ip->addrs[NDIRECT] = addr;
+      new_indirect = 1;
     }
+
     bp = bread(ip->dev, addr);
     a = (uint *)bp->data;
+
     if ((addr = a[bn]) == 0) {
       addr = balloc(ip->dev);
+
       if (addr) {
         a[bn] = addr;
         log_write(bp);
       }
     }
+
     brelse(bp);
+
+    // Undo the indirect allocation if data allocation failed.
+    if (addr == 0 && new_indirect) {
+      bfree(ip->dev, ip->addrs[NDIRECT]);
+      ip->addrs[NDIRECT] = 0;
+    }
+
     return addr;
   }
+
 
   panic("bmap: out of range");
 }
