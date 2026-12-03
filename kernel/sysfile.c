@@ -533,5 +533,135 @@ sys_pipe(void)
 uint64
 sys_rename(void)
 {
-  return -1;
+  char old[MAXPATH], new[MAXPATH];
+  char oname[DIRSIZ], nname[DIRSIZ];
+
+  struct inode *dp = 0;
+  struct inode *ndp = 0;
+  struct inode *ip = 0;
+  struct inode *tp = 0;
+
+  struct dirent de;
+  uint ooff, noff;
+  int ret = -1;
+
+  // Retrieve the paths from user space.
+  if(argstr(0, old, MAXPATH) < 0 ||
+     argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  // Start one filesystem transaction.
+  begin_op();
+
+  // Find both parent directories.
+  dp = nameiparent(old, oname);
+  ndp = nameiparent(new, nname);
+
+  if(dp == 0 || ndp == 0)
+    goto done;
+
+  // Only support same-directory rename for now.
+  if(dp != ndp)
+    goto done;
+
+  // Reject "." and "..".
+  if(strncmp(oname, ".", DIRSIZ) == 0 ||
+     strncmp(oname, "..", DIRSIZ) == 0 ||
+     strncmp(nname, ".", DIRSIZ) == 0 ||
+     strncmp(nname, "..", DIRSIZ) == 0)
+    goto done;
+
+  // Lock the parent directory.
+  ilock(dp);
+
+  if(dp->nlink == 0)
+    goto unlock_parent;
+
+  // Find the source inode.
+  ip = dirlookup(dp, oname, &ooff);
+
+  if(ip == 0)
+    goto unlock_parent;
+
+  // Find the destination inode.
+  tp = dirlookup(dp, nname, &noff);
+
+  // Same inode: successful no-op.
+  if(tp == ip){
+    ret = 0;
+    goto unlock_parent;
+  }
+
+  ilock(ip);
+
+  // Directory moves will be supported later.
+  if(ip->type == T_DIR)
+    goto unlock_source;
+
+  // Check the destination.
+  if(tp != 0){
+    ilock(tp);
+
+    if(tp->type == T_DIR)
+      goto unlock_target;
+  }
+
+  // All checks passed.
+  if(tp == 0){
+
+    // Create the new directory entry.
+    if(dirlink(dp, nname, ip->inum) < 0)
+      goto unlock_target;
+
+  } else {
+
+    // Replace the existing destination entry.
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, nname, DIRSIZ);
+
+    if(writei(dp, 0, (uint64)&de, noff,
+              sizeof(de)) != sizeof(de))
+      panic("rename: replace");
+
+    // Update the replaced inode's link count.
+    tp->nlink--;
+    iupdate(tp);
+  }
+
+  // Remove the original directory entry.
+  memset(&de, 0, sizeof(de));
+
+  if(writei(dp, 0, (uint64)&de, ooff,
+            sizeof(de)) != sizeof(de))
+    panic("rename: remove");
+
+  ret = 0;
+
+unlock_target:
+  if(tp != 0)
+    iunlock(tp);
+
+unlock_source:
+  iunlock(ip);
+
+unlock_parent:
+  iunlock(dp);
+
+done:
+  if(tp != 0)
+    iput(tp);
+
+  if(ip != 0)
+    iput(ip);
+
+  if(dp != 0)
+    iput(dp);
+
+  if(ndp != 0)
+    iput(ndp);
+
+  end_op();
+
+  return ret;
 }
