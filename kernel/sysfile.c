@@ -530,6 +530,46 @@ sys_pipe(void)
   return 0;
 }
 
+// Check whether ancestor is above start in the directory tree.
+static int
+rename_ancestor(struct inode *ancestor, struct inode *start)
+{
+  struct inode *cur = idup(start);
+  struct inode *parent;
+
+  for(;;){
+    if(cur == ancestor){
+      iput(cur);
+      return 1;
+    }
+
+    ilock(cur);
+
+    if(cur->type != T_DIR){
+      iunlockput(cur);
+      return -1;
+    }
+
+    parent = dirlookup(cur, "..", 0);
+    iunlock(cur);
+
+    if(parent == 0){
+      iput(cur);
+      return -1;
+    }
+
+    // The root directory points to itself.
+    if(parent == cur){
+      iput(parent);
+      iput(cur);
+      return 0;
+    }
+
+    iput(cur);
+    cur = parent;
+  }
+}
+
 uint64
 sys_rename(void)
 {
@@ -540,19 +580,19 @@ sys_rename(void)
   struct inode *ndp = 0;
   struct inode *ip = 0;
   struct inode *tp = 0;
+  struct inode *src = 0;
 
   struct dirent de;
   uint ooff, noff;
   int ret = -1;
+  int isdir;
 
-  // Retrieve both paths.
   if(argstr(0, old, MAXPATH) < 0 ||
      argstr(1, new, MAXPATH) < 0)
     return -1;
 
   begin_op();
 
-  // Find both parent directories.
   dp = nameiparent(old, oname);
   ndp = nameiparent(new, nname);
 
@@ -562,14 +602,32 @@ sys_rename(void)
   if(dp->dev != ndp->dev)
     goto done;
 
-  // Reject "." and "..".
+  // Reject special directory names.
   if(strncmp(oname, ".", DIRSIZ) == 0 ||
      strncmp(oname, "..", DIRSIZ) == 0 ||
      strncmp(nname, ".", DIRSIZ) == 0 ||
      strncmp(nname, "..", DIRSIZ) == 0)
     goto done;
 
-  // Lock the parents in inode-number order.
+  // Find the source before locking both parents.
+  ilock(dp);
+
+  if(dp->type != T_DIR || dp->nlink == 0){
+    iunlock(dp);
+    goto done;
+  }
+
+  src = dirlookup(dp, oname, 0);
+  iunlock(dp);
+
+  if(src == 0)
+    goto done;
+
+  // Prevent moves into the source's own subtree.
+  if(rename_ancestor(src, ndp) != 0)
+    goto done;
+
+  // Lock both parents in inode-number order.
   if(dp == ndp){
     ilock(dp);
   } else if(dp->inum < ndp->inum){
@@ -580,21 +638,19 @@ sys_rename(void)
     ilock(dp);
   }
 
-  // Verify that both parents are valid.
   if(dp->type != T_DIR || ndp->type != T_DIR ||
      dp->nlink == 0 || ndp->nlink == 0)
     goto unlock_parents;
 
-  // Find the source.
+  // Repeat the lookup while holding the parent locks.
   ip = dirlookup(dp, oname, &ooff);
 
-  if(ip == 0)
+  if(ip == 0 || ip != src)
     goto unlock_parents;
 
-  // Find the destination.
   tp = dirlookup(ndp, nname, &noff);
 
-  // Same inode: successful no-op.
+  // Same inode means nothing needs to change.
   if(tp == ip){
     ret = 0;
     goto unlock_parents;
@@ -606,21 +662,33 @@ sys_rename(void)
     goto unlock_parents;
 
   ilock(ip);
+  isdir = (ip->type == T_DIR);
 
-  // Directory moves will be added next.
-  if(ip->type == T_DIR)
-    goto unlock_source;
-
-  // Validate the destination.
   if(tp != 0){
     ilock(tp);
 
-    if(tp->type == T_DIR)
+    // Files cannot replace directories and vice versa.
+    if(isdir != (tp->type == T_DIR))
+      goto unlock_target;
+
+    // A destination directory must be empty.
+    if(tp->type == T_DIR && !isdirempty(tp))
       goto unlock_target;
   }
 
-  // Same-directory rename with no target:
-  // change the existing entry directly.
+  // Validate the moved directory's ".." entry.
+  if(isdir && dp != ndp){
+    if(readi(ip, 0, (uint64)&de, sizeof(de),
+             sizeof(de)) != sizeof(de))
+      goto unlock_target;
+
+    if(de.inum != dp->inum ||
+       strncmp(de.name, "..", DIRSIZ) != 0)
+      goto unlock_target;
+  }
+
+  // Same directory with no existing destination:
+  // rename the original entry directly.
   if(tp == 0 && dp == ndp){
     memset(&de, 0, sizeof(de));
     de.inum = ip->inum;
@@ -634,14 +702,11 @@ sys_rename(void)
     goto unlock_target;
   }
 
-  // Create or replace the destination.
+  // Create or replace the destination entry.
   if(tp == 0){
-
     if(dirlink(ndp, nname, ip->inum) < 0)
       goto unlock_target;
-
   } else {
-
     memset(&de, 0, sizeof(de));
     de.inum = ip->inum;
     strncpy(de.name, nname, DIRSIZ);
@@ -650,11 +715,35 @@ sys_rename(void)
               sizeof(de)) != sizeof(de))
       panic("rename: replace");
 
+    // The replaced directory no longer contributes
+    // a link to its parent.
+    if(tp->type == T_DIR){
+      ndp->nlink--;
+      iupdate(ndp);
+    }
+
     tp->nlink--;
     iupdate(tp);
   }
 
-  // Remove the old directory entry.
+  // Update ".." when moving a directory.
+  if(isdir && dp != ndp){
+    memset(&de, 0, sizeof(de));
+    de.inum = ndp->inum;
+    strncpy(de.name, "..", DIRSIZ);
+
+    if(writei(ip, 0, (uint64)&de, sizeof(de),
+              sizeof(de)) != sizeof(de))
+      panic("rename: dotdot");
+
+    dp->nlink--;
+    ndp->nlink++;
+
+    iupdate(dp);
+    iupdate(ndp);
+  }
+
+  // Remove the original directory entry.
   memset(&de, 0, sizeof(de));
 
   if(writei(dp, 0, (uint64)&de, ooff,
@@ -667,7 +756,6 @@ unlock_target:
   if(tp != 0)
     iunlock(tp);
 
-unlock_source:
   iunlock(ip);
 
 unlock_parents:
@@ -682,6 +770,9 @@ unlock_parents:
   }
 
 done:
+  if(src != 0)
+    iput(src);
+
   if(tp != 0)
     iput(tp);
 
