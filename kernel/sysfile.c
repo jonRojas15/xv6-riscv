@@ -545,12 +545,11 @@ sys_rename(void)
   uint ooff, noff;
   int ret = -1;
 
-  // Retrieve the paths from user space.
+  // Retrieve both paths.
   if(argstr(0, old, MAXPATH) < 0 ||
      argstr(1, new, MAXPATH) < 0)
     return -1;
 
-  // Start one filesystem transaction.
   begin_op();
 
   // Find both parent directories.
@@ -560,8 +559,7 @@ sys_rename(void)
   if(dp == 0 || ndp == 0)
     goto done;
 
-  // Only support same-directory rename for now.
-  if(dp != ndp)
+  if(dp->dev != ndp->dev)
     goto done;
 
   // Reject "." and "..".
@@ -571,34 +569,49 @@ sys_rename(void)
      strncmp(nname, "..", DIRSIZ) == 0)
     goto done;
 
-  // Lock the parent directory.
-  ilock(dp);
+  // Lock the parents in inode-number order.
+  if(dp == ndp){
+    ilock(dp);
+  } else if(dp->inum < ndp->inum){
+    ilock(dp);
+    ilock(ndp);
+  } else {
+    ilock(ndp);
+    ilock(dp);
+  }
 
-  if(dp->nlink == 0)
-    goto unlock_parent;
+  // Verify that both parents are valid.
+  if(dp->type != T_DIR || ndp->type != T_DIR ||
+     dp->nlink == 0 || ndp->nlink == 0)
+    goto unlock_parents;
 
-  // Find the source inode.
+  // Find the source.
   ip = dirlookup(dp, oname, &ooff);
 
   if(ip == 0)
-    goto unlock_parent;
+    goto unlock_parents;
 
-  // Find the destination inode.
-  tp = dirlookup(dp, nname, &noff);
+  // Find the destination.
+  tp = dirlookup(ndp, nname, &noff);
 
   // Same inode: successful no-op.
   if(tp == ip){
     ret = 0;
-    goto unlock_parent;
+    goto unlock_parents;
   }
+
+  // Avoid locking an already locked parent.
+  if(ip == dp || ip == ndp ||
+     tp == dp || tp == ndp)
+    goto unlock_parents;
 
   ilock(ip);
 
-  // Directory moves will be supported later.
+  // Directory moves will be added next.
   if(ip->type == T_DIR)
     goto unlock_source;
 
-  // Check the destination.
+  // Validate the destination.
   if(tp != 0){
     ilock(tp);
 
@@ -606,30 +619,42 @@ sys_rename(void)
       goto unlock_target;
   }
 
-  // All checks passed.
-  if(tp == 0){
-
-    // Create the new directory entry.
-    if(dirlink(dp, nname, ip->inum) < 0)
-      goto unlock_target;
-
-  } else {
-
-    // Replace the existing destination entry.
+  // Same-directory rename with no target:
+  // change the existing entry directly.
+  if(tp == 0 && dp == ndp){
     memset(&de, 0, sizeof(de));
     de.inum = ip->inum;
     strncpy(de.name, nname, DIRSIZ);
 
-    if(writei(dp, 0, (uint64)&de, noff,
+    if(writei(dp, 0, (uint64)&de, ooff,
+              sizeof(de)) != sizeof(de))
+      panic("rename: same directory");
+
+    ret = 0;
+    goto unlock_target;
+  }
+
+  // Create or replace the destination.
+  if(tp == 0){
+
+    if(dirlink(ndp, nname, ip->inum) < 0)
+      goto unlock_target;
+
+  } else {
+
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, nname, DIRSIZ);
+
+    if(writei(ndp, 0, (uint64)&de, noff,
               sizeof(de)) != sizeof(de))
       panic("rename: replace");
 
-    // Update the replaced inode's link count.
     tp->nlink--;
     iupdate(tp);
   }
 
-  // Remove the original directory entry.
+  // Remove the old directory entry.
   memset(&de, 0, sizeof(de));
 
   if(writei(dp, 0, (uint64)&de, ooff,
@@ -645,8 +670,16 @@ unlock_target:
 unlock_source:
   iunlock(ip);
 
-unlock_parent:
-  iunlock(dp);
+unlock_parents:
+  if(dp == ndp){
+    iunlock(dp);
+  } else if(dp->inum < ndp->inum){
+    iunlock(ndp);
+    iunlock(dp);
+  } else {
+    iunlock(dp);
+    iunlock(ndp);
+  }
 
 done:
   if(tp != 0)

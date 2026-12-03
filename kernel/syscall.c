@@ -3,9 +3,18 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "syscall.h"
 #include "defs.h"
+
+static struct sleeplock namespace_lock;
+
+void
+namespaceinit(void)
+{
+  initsleeplock(&namespace_lock, "namespace");
+}
 
 // Fetch the uint64 at addr from the current process.
 int
@@ -153,9 +162,24 @@ syscall(void)
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
+    int namespace_op =
+      num == SYS_rename ||
+      num == SYS_link ||
+      num == SYS_unlink ||
+      num == SYS_mkdir ||
+      num == SYS_mknod ||
+      num == SYS_open;
+
+    if(namespace_op)
+      acquiresleep(&namespace_lock);
+
     p->trapframe->a0 = syscalls[num]();
+
+    if(namespace_op)
+      releasesleep(&namespace_lock);
   } else {
     printk("%d %s: unknown sys call %d\n", p->pid, p->name, num);
     p->trapframe->a0 = -1;
   }
 }
+
